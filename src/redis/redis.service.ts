@@ -89,4 +89,32 @@ export class RedisService implements OnModuleInit, OnModuleDestroy {
   async lrange(key: string, start: number, stop: number): Promise<string[]> {
     return this.client.lrange(key, start, stop);
   }
+
+  async cacheWarp<T>(
+      key: string,
+      fn: () => Promise<T>,
+      ttlSeconds?: number
+  ): Promise<{ data: T; cached: boolean }> {
+    const cached = await this.get(key)
+
+    if (cached) {
+      return {
+        data: JSON.parse(cached),
+        cached: true,
+      }
+    }
+
+    const result = await fn()
+
+    await this.set(
+        key,
+        JSON.stringify(result),
+        ttlSeconds
+    )
+
+    return {
+      data: result,
+      cached: false,
+    }
+  }
 }

@@ -10,18 +10,21 @@ import { MoralisProvider } from '../blockchain/providers/moralis.provider';
 import { MetaplexProvider } from '../blockchain/providers/metaplex.provider';
 import { WatchWalletDto } from './dto/watch-wallet.dto';
 import {
-  WalletBalance,
-  TransactionList,
-  WatchedWalletWithBalance,
-  BalanceAlert,
-  TokenBalance,
-  NftItem,
+    WalletBalance,
+    TransactionList,
+    WatchedWalletWithBalance,
+    BalanceAlert,
+    TokenBalance,
+    NftItem,
+    WatchedWallet,
 } from '../blockchain/types/blockchain.types';
 import {
   WALLET_BALANCE_CHANGED,
   WalletBalanceChangedEvent,
 } from './events/wallet-balance-changed.event';
 import { formatBalance, hasBalanceChanged } from '../utils/decimal.utils';
+import { PublicKey } from "@solana/web3.js";
+import { SolanaTransactionService } from "./solana-transaction.service";
 
 // ─── Library reference ────────────────────────────────────────────────────────
 //
@@ -125,6 +128,7 @@ export class WalletService {
     private readonly metaplex: MetaplexProvider,
     private readonly configService: ConfigService,
     private readonly events: EventEmitter2,
+    private readonly solanaTransactionService: SolanaTransactionService,
   ) {
     this.network = this.configService.get<string>('NETWORK', 'ethereum');
   }
@@ -145,7 +149,19 @@ export class WalletService {
   //   7. Return with cached: false
   // ─────────────────────────────────────────────────────────────────────────
   async getBalance(address: string): Promise<WalletBalance> {
-    throw new Error('Not implemented');
+    const {data: lamports, cached} = await this.redis.cacheWarp(
+        CACHE_KEYS.balance(address),
+        () => this.sol.connection.getBalance(new PublicKey(address)),
+        CACHE_TTL.balance
+    )
+
+    return {
+      address,
+      balance: formatBalance(lamports, this.sol.decimals),
+      symbol:  this.sol.symbol,
+      network: this.network,
+      cached
+    }
   }
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -161,7 +177,18 @@ export class WalletService {
   //   7. Return TransactionList with cached: false
   // ─────────────────────────────────────────────────────────────────────────
   async getTransactions(address: string, limit = 10): Promise<TransactionList> {
-    throw new Error('Not implemented');
+    const {data: transactions, cached} = await this.redis.cacheWarp(
+      CACHE_KEYS.transactions(address, limit),
+      () => this.solanaTransactionService.getTransactions(address, limit),
+      CACHE_TTL.transactions
+    )
+
+    return {
+      transactions,
+      cached,
+      address,
+      network: this.network
+    }
   }
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -174,7 +201,13 @@ export class WalletService {
   // Return: { success: true, address: dto.address }
   // ─────────────────────────────────────────────────────────────────────────
   async watchWallet(dto: WatchWalletDto): Promise<{ success: boolean; address: string }> {
-    throw new Error('Not implemented');
+    const data = { address: dto.address, label: dto.label, addedAt: Date.now() }
+    await this.redis.hset(CACHE_KEYS.watchlist, dto.address, JSON.stringify(data))
+
+    return {
+      success:true,
+      address: dto.address
+    }
   }
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -194,9 +227,37 @@ export class WalletService {
   //   6. Persist: await this.redis.set(CACHE_KEYS.lastBalance(address), current)
   //   7. Return WatchedWalletWithBalance[]
   // ─────────────────────────────────────────────────────────────────────────
-  async getWatchedWallets(): Promise<WatchedWalletWithBalance[]> {
-    throw new Error('Not implemented');
-  }
+    async getWatchedWallets(): Promise<WatchedWalletWithBalance[]> {
+        const result: WatchedWalletWithBalance[] = []
+        const all = await this.redis.hgetall(CACHE_KEYS.watchlist)
+        for (let [address, infoStr] of Object.entries(all)) {
+            const info = JSON.parse(infoStr) as WatchedWallet
+
+            const prev = await this.redis.get(CACHE_KEYS.lastBalance(address))
+            const {balance: current} = await this.getBalance(address)
+            if (!prev || hasBalanceChanged(prev, String(current))) {
+                this.events.emit(WALLET_BALANCE_CHANGED, {
+                    address,
+                    network: this.network,
+                    symbol: this.sol.symbol,
+                    previousBalance: prev ?? '0',
+                    currentBalance: current,
+                    detectedAt: Date.now(),
+                } as WalletBalanceChangedEvent)
+            }
+            await this.redis.set(CACHE_KEYS.lastBalance(address), current)
+
+            result.push({
+                address: info.address,
+                label: info.label,
+                addedAt: info.addedAt,
+                balance: current,
+                symbol: this.sol.symbol,
+            })
+        }
+
+        return result
+    }
 
   // ─────────────────────────────────────────────────────────────────────────
   // TODO: Return stored balance change alerts
